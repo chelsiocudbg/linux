@@ -54,17 +54,26 @@
  * cxgb4_ptp_is_ptp_tx - determine whether TX packet is PTP or not
  * @skb: skb of outgoing ptp request
  *
+ * Return: true if @skb is an untagged IPv4/UDP PTP event message sent from
+ * and to UDP port 319, the only kind whose looped back copy
+ * cxgb4_ptp_is_ptp_rx() recognises.  Any other packet would leave
+ * adap->ptp_tx_skb set and block later PTP transmits.
  */
 bool cxgb4_ptp_is_ptp_tx(struct sk_buff *skb)
 {
-	struct udphdr *uh;
+	unsigned int ptp_class = ptp_classify_raw(skb);
+	struct udphdr _uh, *uh;
+	struct iphdr _iph, *iph;
 
-	uh = udp_hdr(skb);
-	return skb->len >= PTP_MIN_LENGTH &&
-		skb->len <= PTP_IN_TRANSMIT_PACKET_MAXNUM &&
-		likely(skb->protocol == htons(ETH_P_IP)) &&
-		ip_hdr(skb)->protocol == IPPROTO_UDP &&
-		uh->dest == htons(PTP_EVENT_PORT);
+	if ((ptp_class & (PTP_CLASS_PMASK | PTP_CLASS_VLAN)) != PTP_CLASS_IPV4)
+		return false;
+
+	/* ptp_classify_raw() checked the destination port only */
+	iph = skb_header_pointer(skb, ETH_HLEN, sizeof(_iph), &_iph);
+	if (!iph)
+		return false;
+	uh = skb_header_pointer(skb, ETH_HLEN + iph->ihl * 4, sizeof(_uh), &_uh);
+	return uh && uh->source == htons(PTP_EVENT_PORT);
 }
 
 bool is_ptp_enabled(struct sk_buff *skb, struct net_device *dev)
@@ -83,11 +92,24 @@ bool is_ptp_enabled(struct sk_buff *skb, struct net_device *dev)
  */
 bool cxgb4_ptp_is_ptp_rx(struct sk_buff *skb)
 {
-	struct udphdr *uh = (struct udphdr *)(skb->data + ETH_HLEN +
-					      IPV4_HLEN(skb->data));
+	struct ethhdr *eth = (struct ethhdr *)skb->data;
+	struct udphdr *uh;
+	struct iphdr *iph;
+	unsigned int ihl;
 
-	return  uh->dest == htons(PTP_EVENT_PORT) &&
-		uh->source == htons(PTP_EVENT_PORT);
+	if (skb_headlen(skb) < ETH_HLEN + sizeof(*iph) ||
+	    eth->h_proto != htons(ETH_P_IP))
+		return false;
+
+	iph = (struct iphdr *)(skb->data + ETH_HLEN);
+	ihl = iph->ihl * 4;
+	if (ihl < sizeof(*iph) || iph->protocol != IPPROTO_UDP ||
+	    skb_headlen(skb) < ETH_HLEN + ihl + sizeof(*uh))
+		return false;
+
+	uh = (struct udphdr *)(skb->data + ETH_HLEN + ihl);
+	return uh->dest == htons(PTP_EVENT_PORT) &&
+	       uh->source == htons(PTP_EVENT_PORT);
 }
 
 /**
@@ -99,16 +121,23 @@ bool cxgb4_ptp_is_ptp_rx(struct sk_buff *skb)
 void cxgb4_ptp_read_hwstamp(struct adapter *adapter, struct port_info *pi)
 {
 	struct skb_shared_hwtstamps *skb_ts = NULL;
+	u32 lo_reg, hi_reg;
 	u64 tx_ts;
 
 	skb_ts = skb_hwtstamps(adapter->ptp_tx_skb);
 
-	tx_ts = t4_read_reg(adapter,
-			    T5_PORT_REG(pi->port_id, MAC_PORT_TX_TS_VAL_LO));
+	if (CHELSIO_CHIP_VERSION(adapter->params.chip) >= CHELSIO_T7) {
+		lo_reg = T7_PORT_REG(pi->lport, T7_MAC_PORT_TX_TS_VAL_LO);
+		hi_reg = T7_PORT_REG(pi->lport, T7_MAC_PORT_TX_TS_VAL_HI);
+	} else {
+		lo_reg = T5_PORT_REG(pi->lport, MAC_PORT_TX_TS_VAL_LO);
+		hi_reg = T5_PORT_REG(pi->lport, MAC_PORT_TX_TS_VAL_HI);
+	}
 
-	tx_ts |= (u64)t4_read_reg(adapter,
-				  T5_PORT_REG(pi->port_id,
-					      MAC_PORT_TX_TS_VAL_HI)) << 32;
+	/* T7 TX_TS_VAL_LO is not 8-byte aligned, use two 32-bit reads */
+	tx_ts = t4_read_reg(adapter, lo_reg);
+	tx_ts |= (u64)t4_read_reg(adapter, hi_reg) << 32;
+
 	skb_ts->hwtstamp = ns_to_ktime(tx_ts);
 	skb_tstamp_tx(adapter->ptp_tx_skb, skb_ts);
 	dev_kfree_skb_any(adapter->ptp_tx_skb);
@@ -179,11 +208,11 @@ int cxgb4_ptp_redirect_rx_packet(struct adapter *adapter, struct port_info *pi)
 	c.op_to_portid = cpu_to_be32(FW_CMD_OP_V(FW_PTP_CMD) |
 				     FW_CMD_REQUEST_F |
 				     FW_CMD_WRITE_F |
-				     FW_PTP_CMD_PORTID_V(pi->port_id));
+				     FW_PTP_CMD_PORTID_V(pi->lport));
 
 	c.retval_len16 = cpu_to_be32(FW_CMD_LEN16_V(sizeof(c) / 16));
 	c.u.init.sc = FW_PTP_SC_RDRX_TYPE;
-	c.u.init.txchan = pi->tx_chan;
+	c.u.init.txchan = pi->lport;
 	c.u.init.absid = cpu_to_be16(receive_q->rspq.abs_id);
 
 	err = t4_wr_mbox(adapter, adapter->mbox, &c, sizeof(c), NULL);
@@ -319,9 +348,13 @@ static int cxgb4_ptp_gettime(struct ptp_clock_info *ptp, struct timespec64 *ts)
 					       ptp_clock_info);
 	u64 ns;
 
-	ns = t4_read_reg(adapter, T5_PORT_REG(0, MAC_PORT_PTP_SUM_LO_A));
-	ns |= (u64)t4_read_reg(adapter,
-			       T5_PORT_REG(0, MAC_PORT_PTP_SUM_HI_A)) << 32;
+	if (CHELSIO_CHIP_VERSION(adapter->params.chip) >= CHELSIO_T7) {
+		ns = t4_read_reg64(adapter, MAC_PTP_SUM_LO_A);
+	} else {
+		ns = t4_read_reg(adapter, T5_PORT_REG(0, MAC_PORT_PTP_SUM_LO_A));
+		ns |= (u64)t4_read_reg(adapter,
+				       T5_PORT_REG(0, MAC_PORT_PTP_SUM_HI_A)) << 32;
+	}
 
 	/* convert to timespec*/
 	*ts = ns_to_timespec64(ns);

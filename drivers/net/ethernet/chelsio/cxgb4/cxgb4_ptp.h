@@ -39,8 +39,6 @@
 #define MAX_PTP_FREQ_ADJ		1000000
 #define PTP_CLOCK_MAX_ADJTIME		10000000 /* 10 ms */
 
-#define PTP_MIN_LENGTH			63
-#define PTP_IN_TRANSMIT_PACKET_MAXNUM	240
 #define PTP_EVENT_PORT			319
 
 enum ptp_rx_filter_mode {
